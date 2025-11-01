@@ -1,0 +1,3 @@
+[submodule "third_party/diva"]
+	path = third_party/diva
+	url = https://github.com/n3slami/Diva
