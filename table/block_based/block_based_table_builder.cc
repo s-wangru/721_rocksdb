@@ -50,6 +50,8 @@
 #include "table/format.h"
 #include "table/meta_blocks.h"
 #include "table/table_builder.h"
+#include "table/diva/diva_range_filter.h"
+#include "table/diva/ngram_filter.h"
 #include "util/bit_fields.h"
 #include "util/coding.h"
 #include "util/compression.h"
@@ -1424,8 +1426,27 @@ BlockBasedTableBuilder::~BlockBasedTableBuilder() {
   assert(rep_->state == Rep::State::kClosed);
 }
 
+void BlockBasedTableBuilder::MaybeRecordDivaKey(const Slice& internal_key) {
+  if (!rep_->table_options.enable_diva_range_filter) return;
+  Slice user = ExtractUserKey(internal_key);
+  diva_user_keys_.emplace_back(user.data(), user.size());
+}
+
 void BlockBasedTableBuilder::Add(const Slice& ikey, const Slice& value) {
   Rep* r = rep_.get();
+  if (DivaRangeFilter::IsEnabled()) {
+    MaybeRecordDivaKey(ikey);
+  }
+  if (NGramFilter::IsEnabled()) {
+    if (!ngram_filter_) {
+      NGramOptions ngram_opts;
+      ngram_opts.gram_len = r->table_options.gram_len;
+      ngram_opts.n_hash = r->table_options.n_hash;
+      ngram_opts.bits_per_key = r->table_options.bits_per_key;
+      ngram_filter_ = NGramFilter::Build(ngram_opts);
+    }
+    ngram_filter_->AddKey(ExtractUserKey(ikey));
+  }
   assert(rep_->state != Rep::State::kClosed);
   if (UNLIKELY(!ok())) {
     return;
@@ -2726,6 +2747,39 @@ Status BlockBasedTableBuilder::Finish() {
   }
   r->state = Rep::State::kClosed;
   r->tail_size = r->offset.LoadRelaxed() - r->props.tail_start_offset;
+
+  if (NGramFilter::IsEnabled() && r->table_options.enable_ngram_filter &&
+      ngram_filter_ != nullptr) {
+    ngram_filter_->Finalize();
+    std::string payload = ngram_filter_->Serialize();
+    if (!payload.empty()) {
+      BlockHandle handle;
+      WriteBlock(Slice(payload), &handle, BlockType::kData);
+
+      // Register in metaindex
+      meta_index_builder.Add("range.ngram", handle);
+    }
+    
+  }
+
+  if (DivaRangeFilter::IsEnabled() && r->table_options.enable_diva_range_filter && !diva_user_keys_.empty()) {
+    DivaRangeFilter::Config cfg;
+    cfg.target_fpr  = r->table_options.diva_target_fpr;
+    cfg.sample_step = r->table_options.diva_sample_step;
+    cfg.load_factor = r->table_options.diva_load_factor;
+    cfg.infix_len   = r->table_options.diva_infix_len;
+
+    auto filter = DivaRangeFilter::BuildFromSortedKeys(diva_user_keys_, cfg);
+    if (filter && filter->valid()) {
+      std::string bytes = filter->Serialize();
+
+      BlockHandle handle;
+      WriteBlock(Slice(bytes), &handle, BlockType::kData);
+
+      // Register in metaindex
+      meta_index_builder.Add("range.diva", handle);
+    }
+  }
 
   return r->GetStatus();
 }

@@ -33,6 +33,7 @@ class BlockBuilder;
 class BlockHandle;
 class WritableFile;
 struct BlockBasedTableOptions;
+class NGramFilter;
 
 extern const uint64_t kBlockBasedTableMagicNumber;
 extern const uint64_t kLegacyBlockBasedTableMagicNumber;
@@ -177,6 +178,10 @@ class BlockBasedTableBuilder : public TableBuilder {
   std::unique_ptr<Rep> rep_;
   struct WorkingAreaPair;
   struct ParallelCompressionRep;
+  std::vector<std::string> diva_user_keys_;
+  std::unique_ptr<NGramFilter> ngram_filter_;
+
+  void MaybeRecordDivaKey(const Slice& internal_key);
 
   // Advanced operation: flush any buffered key/value pairs to file.
   // Can be used to ensure that two adjacent entries never live in

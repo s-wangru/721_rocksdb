@@ -126,6 +126,27 @@ struct CacheUsageOptions {
   std::map<CacheEntryRole, CacheEntryRoleOptions> options_overrides;
 };
 
+struct FilterConfig {
+  // Miss thresholds per level (misses per 1k probes)
+  std::vector<uint32_t> thr1_misses_per_1k = {50, 50, 40, 40, 30, 30, 30};
+  std::vector<uint32_t> thr2_disable_per_1k = {200, 200, 160, 160, 120, 120, 120};
+
+  // Bits-per-key bounds and step when we need to increase budget
+  uint32_t bpk_min = 4;
+  uint32_t bpk_max = 24;
+  uint32_t bpk_step = 2;
+
+  // Hard cap: filters <= this fraction of SST file size
+  double filter_space_cap_ratio = 0.05;  // 5%
+
+  // Initial per-filter base budgets (used for brand new tables)
+  uint32_t diva_bpk_base  = 8;
+  uint32_t ngram_bpk_base = 8;
+
+  // Smoothing for query-mix based split
+  uint32_t mix_ema_window = 100000; // requests
+};
+
 // Configures how SST files using the block-based table format (standard)
 // are written and read. With few exceptions, each option only affects either
 // (a) how new SST files are written, or (b) how SST files are read. If an
@@ -742,6 +763,19 @@ struct BlockBasedTableOptions {
   //
   // Default: 2
   uint64_t num_file_reads_for_auto_readahead = 2;
+
+  bool enable_diva_range_filter = false;
+  bool enable_ngram_filter = false;
+  uint32_t gram_len = 3;
+  uint32_t n_hash = 3;
+  uint32_t bits_per_key = 8;
+  
+  double diva_target_fpr = 0.01;
+  uint32_t diva_sample_step = 64;
+  double diva_load_factor = 0.9;
+  uint32_t diva_infix_len = 16;
+
+  FilterConfig filter_config;
 };
 
 // Table Properties that are specific to block-based table properties.

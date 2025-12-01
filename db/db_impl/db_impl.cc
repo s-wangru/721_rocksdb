@@ -6909,4 +6909,18 @@ void DBImpl::TrackOrUntrackFiles(
   }
 }
 
+
+std::shared_ptr<TableFilterStats>
+DBImpl::GetOrCreateTableFilterStats(uint64_t fn, int level) {
+  std::lock_guard<std::mutex> lg(tfm_mu_);
+  auto& sp = table_filter_map_[fn];
+  if (!sp) sp = std::make_shared<TableFilterStats>();
+  if (level >= 0) sp->level.store(level, std::memory_order_relaxed);
+  return sp;
+}
+
+void DBImpl::OnRangeQuery()    { q_range.fetch_add(1, std::memory_order_relaxed); }
+void DBImpl::OnSubstringQuery(){ q_substr.fetch_add(1, std::memory_order_relaxed); }
+
+
 }  // namespace ROCKSDB_NAMESPACE

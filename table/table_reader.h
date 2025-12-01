@@ -41,6 +41,21 @@ class TableReader {
  public:
   virtual ~TableReader() {}
 
+
+  virtual bool SupportsRangePruning() const { return false; }
+
+  virtual bool RangeMayExist(const Slice& lo, bool lo_inclusive,
+                             const Slice& hi, bool hi_inclusive) const {
+    (void)lo; (void)lo_inclusive; (void)hi; (void)hi_inclusive;
+    return true;
+  }
+  
+  virtual bool MayContainSubstring(const Slice& pattern) const {
+    (void)pattern;
+    return true;
+  }
+
+
   // Returns a new iterator over the table contents.
   // The result of NewIterator() is initially invalid (caller must
   // call one of the Seek methods on the iterator before using it).

@@ -93,6 +93,7 @@
 #include "utilities/merge_operators/bytesxor.h"
 #include "utilities/merge_operators/sortlist.h"
 #include "utilities/persistent_cache/block_cache_tier.h"
+#include "table/diva/diva_range_filter.h"
 #ifdef MEMKIND
 #include "memory/memkind_kmem_allocator.h"
 #endif
@@ -425,6 +426,12 @@ DEFINE_double(read_random_exp_range, 0.0,
               "Only used in readrandom and multireadrandom benchmarks.");
 
 DEFINE_bool(histogram, false, "Print histogram of operation timings");
+
+DEFINE_bool(diva_ab, false,
+            "If true, run the configured benchmarks twice: first with Diva "
+            "disabled, then enabled.");
+DEFINE_bool(diva_enable, false,
+            "Controls Diva on/off when --diva_ab=false.");
 
 DEFINE_bool(confidence_interval_only, false,
             "Print 95% confidence interval upper and lower bounds only for "
@@ -8992,6 +8999,11 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
   }
 
   ROCKSDB_NAMESPACE::Benchmark benchmark;
+  if (FLAGS_diva_ab) {
+    DivaRangeFilter::SetEnabled(true);
+  } else {
+    DivaRangeFilter::SetEnabled(FLAGS_diva_enable);
+  }
   benchmark.Run(hooks);
 
   if (FLAGS_print_malloc_stats) {

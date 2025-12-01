@@ -69,6 +69,9 @@
 #include "table/persistent_cache_helper.h"
 #include "table/persistent_cache_options.h"
 #include "table/sst_file_writer_collectors.h"
+#include "table/diva/diva_range_filter.h"
+#include "table/diva/ngram_filter.h"
+#include "rocksdb/table_filter_stats.h"
 #include "table/two_level_iterator.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
@@ -995,6 +998,79 @@ Status BlockBasedTable::Open(
           "cache capacity for memory allocation");
     }
   }
+
+
+  if (DivaRangeFilter::IsEnabled()) {
+    BlockContents contents;
+    if (new_table && new_table->rep_ && new_table->rep_->file && !new_table->rep_->diva_enabled) {
+
+    Status s2 = ReadMetaBlock(
+      new_table->rep_->file.get(),                 // RandomAccessFileReader*
+          prefetch_buffer.get(),
+          file_size,
+          footer.table_magic_number(),
+          ioptions,
+          read_options,
+          "range.diva", // name must match what writer used
+          BlockType::kData,   
+          &contents,
+          nullptr);
+
+      if (s2.ok() && contents.data.size() > 0) {
+        std::string buf(contents.data.data(), contents.data.size());
+
+        std::unique_ptr<DivaRangeFilter> diva_tmp =
+            DivaRangeFilter::FromBytes(buf.data(), buf.size());
+        if (diva_tmp) {
+          if (new_table) {
+            if (auto* bbt = dynamic_cast<BlockBasedTable*>(new_table.get())) {
+              bbt->diva_range_filter_.reset(diva_tmp.release());
+              ROCKS_LOG_INFO(ioptions.info_log, "DIVA: range filter installed");
+            } else {
+              ROCKS_LOG_WARN(ioptions.info_log, "DIVA: new_table is not BlockBasedTable");
+            }
+          } else {
+            ROCKS_LOG_WARN(ioptions.info_log, "DIVA: new_table is null; skipping install");
+          }
+        } else {
+          ROCKS_LOG_WARN(ioptions.info_log, "DIVA: FromBytes() failed");
+        }
+      } else {
+        ROCKS_LOG_INFO(ioptions.info_log, "DIVA: meta block not present/read failed: %s",
+                      s2.ToString().c_str());
+      }
+    } else {
+      ROCKS_LOG_WARN(ioptions.info_log,
+                    "DIVA: table/rep_/file not ready; skipping install");
+    }
+  }
+
+  if (NGramFilter::IsEnabled()) {
+    BlockContents contents;
+    Status sng = ReadMetaBlock(
+        new_table->rep_->file.get(),
+            prefetch_buffer.get(),
+            file_size,
+            footer.table_magic_number(),
+            ioptions,
+            read_options,
+            "range.ngram",
+            BlockType::kData,
+            &contents,
+            nullptr);
+
+
+    if (sng.ok() && contents.data.size() > 0) {
+      std::string buf(contents.data.data(), contents.data.size());
+      std::unique_ptr<NGramFilter> ng = NGramFilter::FromBytes(buf.data(), buf.size());
+      if (ng) {
+        auto* bbt = static_cast<BlockBasedTable*>(new_table.get());
+        bbt->ngram_filter_.reset(ng.release());
+      }
+    }
+  }
+
+
 
   if (s.ok()) {
     *table_reader = std::move(new_table);
@@ -3509,4 +3585,25 @@ void BlockBasedTable::MarkObsolete(uint32_t uncache_aggressiveness) {
   rep_->uncache_aggressiveness.StoreRelaxed(uncache_aggressiveness);
 }
 
+void DivaFilterDeleter::operator()(DivaRangeFilter* p) const {
+  delete p;
+}
+
+bool BlockBasedTable::SupportsRangePruning() const {
+  return diva_range_filter_ != nullptr;
+}
+
+bool BlockBasedTable::RangeMayExist(const Slice& lo, bool lo_inc,
+                                    const Slice& hi, bool hi_inc) const {
+  if (!diva_range_filter_) return true;
+  return diva_range_filter_->RangeMayExist(lo, lo_inc, hi, hi_inc);
+}
+
+
+bool BlockBasedTable::MayContainSubstring(const Slice& pattern) const {
+  if (!ngram_filter_) return true;
+  return ngram_filter_->MayContain(pattern);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
+

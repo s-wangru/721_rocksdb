@@ -250,6 +250,10 @@ class TableBuilder {
   // the CPU microseconds used. 0 = no work outside calling thread, or not
   // supported.
   virtual uint64_t GetWorkerCPUMicros() const { return 0; }
+
+  uint32_t diva_bits_per_key_override = 0;
+  uint32_t ngram_bits_per_key_override = 0;
+  bool     disable_diva_range_filter = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

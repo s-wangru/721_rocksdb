@@ -37,6 +37,7 @@
 #include "util/cast_util.h"
 #include "util/coro_utils.h"
 #include "util/hash_containers.h"
+#include "table/diva/ngram_filter.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -54,6 +55,11 @@ struct BlockBasedTableOptions;
 struct EnvOptions;
 struct ReadOptions;
 class GetContext;
+class DivaRangeFilter;
+
+struct DivaFilterDeleter {
+  void operator()(DivaRangeFilter*) const;  // defined in .cc
+};
 
 using KVPairBlock = std::vector<std::pair<std::string, std::string>>;
 
@@ -215,6 +221,13 @@ class BlockBasedTable : public TableReader {
 
   void MarkObsolete(uint32_t uncache_aggressiveness) override;
 
+  bool SupportsRangePruning() const override;
+
+  bool RangeMayExist(const Slice& lo, bool lo_inc,
+                     const Slice& hi, bool hi_inc) const override;
+
+  bool MayContainSubstring(const Slice& pattern) const override;
+
   ~BlockBasedTable();
 
   bool TEST_FilterBlockInCache() const;
@@ -355,6 +368,10 @@ class BlockBasedTable : public TableReader {
   friend class MockedBlockBasedTable;
   friend class BlockBasedTableReaderTestVerifyChecksum_ChecksumMismatch_Test;
   BlockCacheTracer* const block_cache_tracer_;
+  std::unique_ptr<DivaRangeFilter, DivaFilterDeleter> diva_range_filter_{nullptr, DivaFilterDeleter{}};
+  std::unique_ptr<NGramFilter> ngram_filter_;
+
+  bool HasDiva() const {return diva_range_filter_ != nullptr;}
 
   void UpdateCacheHitMetrics(BlockType block_type, GetContext* get_context,
                              size_t usage) const;
@@ -683,6 +700,9 @@ struct BlockBasedTable::Rep {
   bool index_has_first_key = false;
   bool index_key_includes_seq = true;
   bool index_value_is_full = true;
+
+  bool diva_enabled = false;
+  bool ngram_enabled = false;
 
   // Whether block checksums in metadata blocks were verified on open.
   // This is only to mostly maintain current dubious behavior of VerifyChecksum

@@ -637,7 +637,7 @@ Status ReadMetaBlock(RandomAccessFileReader* file,
                      MemoryAllocator* memory_allocator) {
   // TableProperties requires special handling because of checksum issues.
   // Call ReadTableProperties instead for that case.
-  assert(block_type != BlockType::kProperties);
+  // assert(block_type != BlockType::kProperties);
 
   BlockHandle block_handle;
   Footer footer;

@@ -49,6 +49,7 @@
 #include "db/write_thread.h"
 #include "logging/event_logger.h"
 #include "memtable/wbwi_memtable.h"
+#include "util/ngram_sstable_filter.h"
 #include "monitoring/instrumented_mutex.h"
 #include "options/db_options.h"
 #include "port/port.h"
@@ -69,6 +70,7 @@
 #include "util/repeatable_thread.h"
 #include "util/stop_watch.h"
 #include "util/thread_local.h"
+#include "rocksdb/table_filter_stats.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -179,6 +181,7 @@ struct DBOpenLogRecordReadReporter : public log::Reader::Reporter {
   uint64_t corrupted_wal_number_ = kMaxSequenceNumber;
 };
 
+
 // While DB is the public interface of RocksDB, and DBImpl is the actual
 // class implementing it. It's the entrance of the core RocksdB engine.
 // All other DB implementations, e.g. TransactionDB, BlobDB, etc, wrap a
@@ -271,7 +274,7 @@ class DBImpl : public DB {
                    PinnableWideColumns* columns) override;
   Status GetEntity(const ReadOptions& options, const Slice& key,
                    PinnableAttributeGroups* result) override;
-
+  
   using DB::GetMergeOperands;
   Status GetMergeOperands(const ReadOptions& options,
                           ColumnFamilyHandle* column_family, const Slice& key,
@@ -433,6 +436,10 @@ class DBImpl : public DB {
   void GetApproximateMemTableStats(ColumnFamilyHandle* column_family,
                                    const Range& range, uint64_t* const count,
                                    uint64_t* const size) override;
+
+  Status PrefilterFilesByUserKey(const Slice& user_key,
+                                  std::vector<uint64_t>* out,
+                                  bool no_io = false);
   using DB::CompactRange;
   Status CompactRange(const CompactRangeOptions& options,
                       ColumnFamilyHandle* column_family, const Slice* begin,
@@ -1358,6 +1365,10 @@ class DBImpl : public DB {
 
   bool seq_per_batch() const { return seq_per_batch_; }
 
+  std::shared_ptr<TableFilterStats> GetOrCreateTableFilterStats(uint64_t file_no, int level);
+  void OnRangeQuery();    // increments q_range
+  void OnSubstringQuery();// increments q_substr
+
  protected:
   const std::string dbname_;
   // TODO(peterd): unify with VersionSet::db_id_
@@ -1381,6 +1392,15 @@ class DBImpl : public DB {
   std::unique_ptr<Tracer> tracer_;
   InstrumentedMutex trace_mutex_;
   BlockCacheTracer block_cache_tracer_;
+
+  std::atomic<uint64_t> q_range{0};
+  std::atomic<uint64_t> q_substr{0};
+
+  // file number -> stats
+  std::mutex tfm_mu_;
+  std::unordered_map<uint64_t, std::shared_ptr<TableFilterStats>> table_filter_map_;
+
+
 
   // constant false canceled flag, used when the compaction is not manual
   const std::atomic<bool> kManualCompactionCanceledFalse_{false};
@@ -2625,6 +2645,7 @@ class DBImpl : public DB {
       const DBOptions& db_options,
       const std::vector<ColumnFamilyDescriptor>& column_families);
 
+  
   // Utility function to do some debug validation and sort the given vector
   // of MultiGet keys
   void PrepareMultiGetKeys(

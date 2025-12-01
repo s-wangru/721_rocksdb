@@ -30,6 +30,8 @@
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/stop_watch.h"
+#include "rocksdb/table_filter_stats.h"
+#include "table/block_based/block_based_table_reader.h"
 
 // Generate the regular and coroutine versions of some methods by
 // including table_cache_sync_and_async.h twice
@@ -57,6 +59,21 @@ void AppendVarint64(IterKey* key, uint64_t v) {
   char buf[10];
   auto ptr = EncodeVarint64(buf, v);
   key->TrimAppend(key->Size(), buf, ptr - buf);
+}
+
+
+std::mutex g_table_stats_mu;
+std::unordered_map<uint64_t, std::shared_ptr<rocksdb::TableFilterStats>> g_table_stats;
+
+std::shared_ptr<rocksdb::TableFilterStats>
+GetOrCreateTableFilterStats(uint64_t file_number, int level_hint) {
+  std::lock_guard<std::mutex> lg(g_table_stats_mu);
+  auto it = g_table_stats.find(file_number);
+  if (it != g_table_stats.end()) return it->second;
+  auto st = std::make_shared<rocksdb::TableFilterStats>();
+  st->level.store(level_hint, std::memory_order_relaxed);
+  g_table_stats.emplace(file_number, st);
+  return st;
 }
 
 }  // anonymous namespace
@@ -219,6 +236,46 @@ Status TableCache::FindTable(
   return Status::OK();
 }
 
+class CountMissWrapper : public InternalIteratorBase<Slice> {
+ public:
+  CountMissWrapper(InternalIteratorBase<Slice>* it,
+                   std::shared_ptr<TableFilterStats> stats)
+      : it_(it), stats_(std::move(stats)) {}
+
+  ~CountMissWrapper() override {
+    if (stats_ && !saw_key_) {
+      stats_->misses.fetch_add(1, std::memory_order_relaxed);
+    }
+    delete it_;
+  }
+
+  void Seek(const Slice& k) override { it_->Seek(k); MarkIfValid(); }
+  void SeekForPrev(const Slice& k) override { it_->SeekForPrev(k); MarkIfValid(); }
+  void SeekToFirst() override { it_->SeekToFirst(); MarkIfValid(); }
+  void SeekToLast() override { it_->SeekToLast(); MarkIfValid(); }
+  void Next() override { it_->Next(); MarkIfValid(); }
+  void Prev() override { it_->Prev(); MarkIfValid(); }
+
+  bool Valid() const override { return it_->Valid(); }
+  Slice key() const override { return it_->key(); }
+  Slice value() const override { return it_->value(); }
+  Status status() const override { return it_->status(); }
+  bool IsKeyPinned() const override { return it_->IsKeyPinned(); }
+  bool IsValuePinned() const override { return it_->IsValuePinned(); }
+
+ private:
+  void MarkIfValid() {
+    if (!saw_key_ && it_->Valid()) {
+      saw_key_ = true;
+    }
+  }
+
+  InternalIteratorBase<Slice>* it_;
+  std::shared_ptr<TableFilterStats> stats_;
+  bool saw_key_ = false;
+};
+
+
 InternalIterator* TableCache::NewIterator(
     const ReadOptions& options, const FileOptions& file_options,
     const InternalKeyComparator& icomparator, const FileMetaData& file_meta,
@@ -254,6 +311,51 @@ InternalIterator* TableCache::NewIterator(
   }
   InternalIterator* result = nullptr;
   if (s.ok()) {
+    auto stats = GetOrCreateTableFilterStats(file_meta.fd.GetNumber(), level);
+    if (stats) {
+      stats->probes.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool rf_disabled = stats->disable_range.load(std::memory_order_relaxed);
+
+    if (!rf_disabled && !for_compaction && table_reader != nullptr &&
+        table_reader->SupportsRangePruning()) {
+      const Slice* lb = options.iterate_lower_bound;
+      const Slice* ub = options.iterate_upper_bound;
+
+      const Slice& smallest_user = file_meta.smallest.user_key();
+      const Slice& largest_user  = file_meta.largest.user_key();
+      const Slice& left_key  = lb ? *lb : smallest_user;
+      const Slice& right_key = ub ? *ub : largest_user;
+      if (!table_reader->RangeMayExist(
+              left_key, true,
+              right_key, false)) {
+        // Key range definitely does not exist
+        if (stats) stats->misses.fetch_add(1, std::memory_order_relaxed);
+
+        if (handle != nullptr) {
+          cache_.Release(handle);
+        }
+        return NewEmptyInternalIterator<Slice>(arena);
+      }
+    }
+
+    if (!rf_disabled && !options.substring_pattern.empty()) {
+      if (auto* bbt = dynamic_cast<BlockBasedTable*>(table_reader)) {
+        if (bbt->ngram_filter_ &&
+            !bbt->ngram_filter_->MayContain(options.substring_pattern)) {
+          // Prune this file: no substring match possible.
+          // Return an empty iterator for this SST.
+          if (stats) stats->misses.fetch_add(1, std::memory_order_relaxed);
+
+          if (handle != nullptr) {
+            cache_.Release(handle);
+          }
+          return NewEmptyInternalIterator(arena);
+        }
+      }
+    }
+
     if (options.table_filter &&
         !options.table_filter(*table_reader->GetTableProperties())) {
       result = NewEmptyInternalIterator<Slice>(arena);
@@ -263,6 +365,7 @@ InternalIterator* TableCache::NewIterator(
           skip_filters, caller, file_options.compaction_readahead_size,
           allow_unprepared_value);
     }
+    
     if (handle != nullptr) {
       cache_.RegisterReleaseAsCleanup(handle, *result);
       handle = nullptr;  // prevent from releasing below
@@ -275,6 +378,7 @@ InternalIterator* TableCache::NewIterator(
       *table_reader_ptr = table_reader;
     }
   }
+
   if (s.ok() && !options.ignore_range_deletions) {
     if (range_del_iter != nullptr) {
       auto new_range_del_iter =

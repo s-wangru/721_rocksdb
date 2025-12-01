@@ -579,6 +579,8 @@ endif()
 
 include_directories(${PROJECT_SOURCE_DIR})
 include_directories(${PROJECT_SOURCE_DIR}/include)
+include_directories(${PROJECT_SOURCE_DIR}/third_party/diva/include)
+include_directories(${PROJECT_SOURCE_DIR}/table/diva)
 
 if(USE_COROUTINES)
   if(USE_FOLLY OR USE_FOLLY_LITE)
@@ -889,11 +891,13 @@ set(SOURCES
         util/dynamic_bloom.cc
         util/hash.cc
         util/murmurhash.cc
+        util/ngram_filter_policy.cc
+        util/ngram_sstable_filter.cc
         util/random.cc
         util/rate_limiter.cc
         util/ribbon_config.cc
         util/slice.cc
-        util/file_checksum_helper.cc
+        util/file_checksum_helper.cc 
         util/status.cc
         util/stderr_logger.cc
         util/string_util.cc
@@ -975,6 +979,9 @@ set(SOURCES
         utilities/write_batch_with_index/write_batch_with_index_internal.cc)
 
 list(APPEND SOURCES
+  table/diva/diva_range_filter.cc
+  table/diva/ngram_filter.cc
+  table/diva/ngram_filter.h
   utilities/transactions/lock/range/range_tree/lib/locktree/concurrent_tree.cc
   utilities/transactions/lock/range/range_tree/lib/locktree/keyrange.cc
   utilities/transactions/lock/range/range_tree/lib/locktree/lock_request.cc
@@ -1147,18 +1154,44 @@ string(REGEX REPLACE "[^0-9: /-]+" "" GIT_DATE "${GIT_DATE}")
 set(BUILD_VERSION_CC ${CMAKE_BINARY_DIR}/build_version.cc)
 configure_file(util/build_version.cc.in ${BUILD_VERSION_CC} @ONLY)
 
+add_library(diva_wormhole
+  third_party/diva/include/wormhole/lib.c
+  third_party/diva/include/wormhole/wh.c
+  third_party/diva/include/wormhole/kv.c
+  third_party/diva/include/wormhole/wh_int.c
+)
+
+
+target_include_directories(diva_wormhole
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/diva/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/diva>
+)
+target_compile_definitions(diva_wormhole PRIVATE NDEBUG)
+# Enable SSSE3 (pshufb) and SSE4.2 (crc32) for these C sources on x86/AMD64.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86|i386")
+  target_compile_options(diva_wormhole PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:-mssse3 -msse4.2>
+  )
+else()
+  message(FATAL_ERROR "diva_wormhole uses x86 SSSE3/SSE4.2 intrinsics; build on x86_64 or add a portable fallback.")
+endif()
+
+set_target_properties(diva_wormhole PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+
 add_library(${ROCKSDB_STATIC_LIB} STATIC ${SOURCES} ${BUILD_VERSION_CC})
 target_include_directories(${ROCKSDB_STATIC_LIB} PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
-target_link_libraries(${ROCKSDB_STATIC_LIB} PRIVATE
-  ${THIRDPARTY_LIBS} ${SYSTEM_LIBS})
+target_link_libraries(${ROCKSDB_STATIC_LIB}
+  PRIVATE ${THIRDPARTY_LIBS} ${SYSTEM_LIBS} diva_wormhole)
 
 if(ROCKSDB_BUILD_SHARED)
   add_library(${ROCKSDB_SHARED_LIB} SHARED ${SOURCES} ${BUILD_VERSION_CC})
   target_include_directories(${ROCKSDB_SHARED_LIB} PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
   target_link_libraries(${ROCKSDB_SHARED_LIB} PRIVATE
-    ${THIRDPARTY_LIBS} ${SYSTEM_LIBS})
+    ${THIRDPARTY_LIBS} ${SYSTEM_LIBS} diva_wormhole)
 
   if(WIN32)
     set_target_properties(${ROCKSDB_SHARED_LIB} PROPERTIES
@@ -1265,6 +1298,18 @@ if(NOT WIN32 OR ROCKSDB_INSTALL_ON_WINDOWS)
       INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
     )
   endif()
+
+  install(
+    DIRECTORY third_party/diva/include/
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/diva
+  )
+
+  install(
+    TARGETS diva_wormhole
+    EXPORT RocksDBTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  )
 
   install(
     EXPORT RocksDBTargets
@@ -1468,6 +1513,7 @@ if(WITH_TESTS)
         util/filelock_test.cc
         util/hash_test.cc
         util/heap_test.cc
+        util/ngram_sstable_filter_test.cc
         util/random_test.cc
         util/rate_limiter_test.cc
         util/repeatable_thread_test.cc
@@ -1583,7 +1629,17 @@ if(WITH_BENCHMARK_TOOLS)
     tools/tool_hooks.cc
     tools/db_bench_tool.cc)
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS} diva_wormhole)
+
+  add_executable(diva_sparse_loader
+    tools/diva_sparse_loader.cc)
+  target_link_libraries(diva_sparse_loader
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  add_executable(diva_range_bench${ARTIFACT_SUFFIX}
+    tools/diva_bench.cc)
+  target_link_libraries(diva_range_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS} diva_wormhole)
 
   add_executable(cache_bench${ARTIFACT_SUFFIX}
     cache/cache_bench.cc
@@ -1599,7 +1655,8 @@ if(WITH_BENCHMARK_TOOLS)
   add_executable(range_del_aggregator_bench${ARTIFACT_SUFFIX}
     db/range_del_aggregator_bench.cc)
   target_link_libraries(range_del_aggregator_bench${ARTIFACT_SUFFIX}
-    ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+    ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS} diva_wormhole)
+
 
   add_executable(table_reader_bench${ARTIFACT_SUFFIX}
     table/table_reader_bench.cc)
@@ -1621,6 +1678,17 @@ if(WITH_BENCHMARK_TOOLS)
     utilities/transactions/lock/point/point_lock_bench_tool.cc)
   target_link_libraries(point_lock_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+
+  add_executable(ngram_filter_benchmark_like${ARTIFACT_SUFFIX}
+    tools/ngram_filter_benchmark_like.cc)
+  target_link_libraries(ngram_filter_benchmark_like${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+
+  add_executable(ngram_filter_benchmark_like_selective${ARTIFACT_SUFFIX}
+    tools/ngram_filter_benchmark_like_selective.cc)
+  target_link_libraries(ngram_filter_benchmark_like_selective${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)
